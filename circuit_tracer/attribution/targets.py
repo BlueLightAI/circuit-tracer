@@ -38,6 +38,8 @@ class CustomTarget(NamedTuple):
     token_str: str
     prob: float
     vec: torch.Tensor
+    layer: int | None = None
+    pos: int | None = None
 
 
 TargetSpec = CustomTarget | tuple[str, float, torch.Tensor]
@@ -70,6 +72,8 @@ class AttributionTargets:
         *,
         max_n_logits: int = 10,
         desired_logit_prob: float = 0.95,
+        layer: None | int | torch.Tensor = None,
+        pos: None | int | torch.Tensor = None,
     ):
         """Build attribution targets from user specification.
 
@@ -91,6 +95,9 @@ class AttributionTargets:
         self.tokenizer = tokenizer
         ctor_shared = {"logits": logits, "unembed_proj": unembed_proj, "tokenizer": tokenizer}
 
+        self.layer = layer
+        self.pos = pos
+
         # Dispatch to appropriate constructor based on input type
         if attribution_targets is None:
             salient_ctor = {"max_n_logits": max_n_logits, "desired_logit_prob": desired_logit_prob}
@@ -104,7 +111,7 @@ class AttributionTargets:
             if isinstance(first, str):
                 attr_spec = self._from_str(token_strs=attribution_targets, **ctor_shared)  # type: ignore[arg-type]
             elif isinstance(first, (tuple, CustomTarget)):
-                attr_spec = self._from_tuple(target_tuples=attribution_targets, **ctor_shared)  # type: ignore[arg-type]
+                attr_spec= self._from_tuple(target_tuples=attribution_targets, **ctor_shared)  # type: ignore[arg-type]
             else:
                 raise TypeError(
                     f"Sequence elements must be str or TargetSpec (CustomTarget or "
@@ -115,7 +122,27 @@ class AttributionTargets:
                 f"attribution_targets must be None, torch.Tensor, Sequence[str], "
                 f"or Sequence[TargetSpec], got {type(attribution_targets)}"
             )
-        self.logit_targets, self.logit_probabilities, self.logit_vectors = attr_spec
+        if len(attr_spec) == 3:
+            self.logit_targets, self.logit_probabilities, self.logit_vectors = attr_spec
+        else:
+            self.logit_targets, self.logit_probabilities, self.logit_vectors, self.layer, self.pos = attr_spec
+
+    
+    def get_layers(self, n_layers: int) -> torch.Tensor:
+        if self.layer is not None:
+            if isinstance(self.layer, int):
+                return torch.full((len(self),), self.layer)
+            else:
+                return self.layer
+        return torch.full((len(self),), n_layers)
+    
+    def get_pos(self, n_pos: int) -> torch.Tensor:
+        if self.pos is not None:
+            if isinstance(self.pos, int):
+                return torch.full((len(self),), self.pos)
+            else:
+                return self.pos
+        return torch.full((len(self),), n_pos - 1)
 
     def __len__(self) -> int:
         """Number of attribution targets."""
@@ -325,29 +352,27 @@ class AttributionTargets:
             ValueError: If the tuple has wrong length or element types
         """
         if not isinstance(target, CustomTarget):
-            if len(target) != 3:
-                raise ValueError(
-                    f"Tuple targets must have exactly 3 elements "
-                    f"(token_str, probability, vector), got {len(target)}"
-                )
-            token_str, prob, vec = target
-        else:
-            token_str, prob, vec = target.token_str, target.prob, target.vec
+            try: 
+                target = CustomTarget(*target)
+            except Exception:
+                raise ValueError("Invalid format for tuple target")
+        token_str, prob, vec = target.token_str, target.prob, target.vec
+
         if not isinstance(token_str, str):
             raise TypeError(f"Custom target token_str must be str, got {type(token_str)}")
         if not isinstance(prob, (int, float)):
             raise TypeError(f"Custom target prob must be int or float, got {type(prob)}")
         if not isinstance(vec, torch.Tensor):
             raise TypeError(f"Custom target vec must be torch.Tensor, got {type(vec)}")
-        return CustomTarget(token_str=token_str, prob=float(prob), vec=vec)
+        return target
 
     @staticmethod
     def _from_tuple(
-        target_tuples: Sequence[TargetSpec],
+        target_tuples: Sequence[CustomTarget],
         logits: torch.Tensor,
         unembed_proj: torch.Tensor,
         tokenizer,
-    ) -> tuple[list[LogitTarget], torch.Tensor, torch.Tensor]:
+    ) -> tuple[list[LogitTarget], torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         """Construct from fully specified custom targets.
 
         Each target provides (token_str, prob, vec) for an arbitrary
@@ -370,7 +395,15 @@ class AttributionTargets:
             logit_targets.append(LogitTarget(token_str=validated.token_str, vocab_idx=virtual_idx))
             probs.append(validated.prob)
             vecs.append(validated.vec)
-        return logit_targets, torch.tensor(probs), torch.stack(vecs)
+        if all(t.layer is not None for t in target_tuples):
+            layer = torch.tensor([t.layer for t in target_tuples])
+        else:
+            layer = None
+        if all(t.pos is not None for t in target_tuples):
+            pos = torch.tensor([t.pos for t in target_tuples])
+        else:
+            pos = None
+        return logit_targets, torch.tensor(probs), torch.stack(vecs), layer, pos
 
     @staticmethod
     def _compute_logit_vecs(

@@ -193,11 +193,15 @@ def _run_attribution(
     # Phase 3: logit attribution
     logger.info("Phase 3: Computing logit attributions")
     phase_start = time.time()
+
+    logit_layers = targets.get_layers(n_layers)
+    logit_pos = targets.get_pos(n_pos)
+
     for i in range(0, len(targets), batch_size):
         batch = targets.logit_vectors[i : i + batch_size]
         rows = ctx.compute_batch(
-            layers=torch.full((batch.shape[0],), n_layers),
-            positions=torch.full((batch.shape[0],), n_pos - 1),
+            layers=logit_layers[i:i+batch_size],
+            positions=logit_pos[i:i+batch_size],
             inject_values=batch,
         )
         edge_matrix[i : i + batch.shape[0], :logit_offset] = rows.cpu()
